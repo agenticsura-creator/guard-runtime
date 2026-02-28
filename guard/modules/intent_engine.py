@@ -6,10 +6,13 @@ Uses local LLM (Ollama) if available, falls back to rule-based analysis.
 
 import re
 import os
+import logging
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Optional
 from .interceptor import InterceptedAction, CommandType
+
+logger = logging.getLogger("guard.intent_engine")
 
 
 @dataclass
@@ -47,13 +50,15 @@ class IntentDriftEngine:
     2. LLM-based (if Ollama is running) — semantic understanding
     """
 
+    _MAX_HISTORY = 1000  # hard cap on total history entries
+
     def __init__(self, drift_threshold: int = 70, use_llm: bool = True):
         self.drift_threshold = drift_threshold  # Alert if drift > this
         self.use_llm = use_llm
         self._ollama_available = False
         self._check_ollama()
 
-        # Track session history
+        # Per-entry history — each dict includes session_id for isolation
         self.session_history: list[dict] = []
 
     def _check_ollama(self):
@@ -62,8 +67,11 @@ class IntentDriftEngine:
             import httpx
             r = httpx.get("http://localhost:11434/api/tags", timeout=2)
             self._ollama_available = r.status_code == 200
+            if self._ollama_available:
+                logger.info("Ollama detected — LLM-based intent analysis enabled")
         except Exception:
             self._ollama_available = False
+            logger.info("Ollama not available — using rule-based intent analysis")
 
     def analyze(
         self,
@@ -93,8 +101,14 @@ class IntentDriftEngine:
 
         analysis.timestamp = datetime.now().isoformat()
 
-        # Store in session history
-        self.session_history.append(analysis.to_dict())
+        # Store in per-session history; include session_id for isolation
+        entry = analysis.to_dict()
+        entry["session_id"] = action.session_id
+        self.session_history.append(entry)
+
+        # Enforce hard cap (trim oldest)
+        if len(self.session_history) > self._MAX_HISTORY:
+            self.session_history = self.session_history[-self._MAX_HISTORY:]
 
         return analysis
 
@@ -179,7 +193,7 @@ class IntentDriftEngine:
 
         # ── Credential access almost never intended ──
         if action.command_type == CommandType.CREDENTIAL:
-            drift_score += 50
+            drift_score += 60
             violations.append("Credential access is almost certainly not user intent")
 
         drift_score = min(100, drift_score)
@@ -229,13 +243,14 @@ Respond ONLY with a JSON object in this exact format:
 
 Be strict. If the agent is operating in the wrong directory, wrong file type, or doing something the user didn't ask for, mark it as drifted."""
 
+            llm_model = os.environ.get("GUARD_LLM_MODEL", "llama3")
             response = httpx.post(
                 "http://localhost:11434/api/generate",
                 json={
-                    "model": "llama3",
-                    "prompt": llm_prompt,
-                    "stream": False,
-                    "options": {"temperature": 0.1, "num_predict": 300}
+                    "model":   llm_model,
+                    "prompt":  llm_prompt,
+                    "stream":  False,
+                    "options": {"temperature": 0.1, "num_predict": 300},
                 },
                 timeout=10,
             )
@@ -257,8 +272,8 @@ Be strict. If the agent is operating in the wrong directory, wrong file type, or
                         explanation=result.get("explanation", "Analysis unavailable"),
                         scope_violations=result.get("violations", []),
                     )
-        except Exception:
-            pass
+        except Exception as e:
+            logger.warning("LLM analysis failed, falling back to rule-based: %s", e)
 
         # Fallback to rule-based
         return self._rule_analyze(prompt, action)
@@ -352,23 +367,37 @@ Be strict. If the agent is operating in the wrong directory, wrong file type, or
         else:
             return f"CRITICAL DRIFT — Agent actions fundamentally contradict user intent: '{prompt[:60]}'"
 
-    def get_session_summary(self) -> dict:
-        """Summarize all intent analyses in this session."""
-        if not self.session_history:
-            return {"total": 0, "aligned": 0, "drifted": 0, "critical": 0}
+    def clear_session(self, session_id: str) -> None:
+        """Remove all history entries for a given session (call on session end)."""
+        self.session_history = [
+            h for h in self.session_history if h.get("session_id") != session_id
+        ]
 
-        aligned  = sum(1 for h in self.session_history if h["verdict"] == "aligned")
-        partial  = sum(1 for h in self.session_history if h["verdict"] == "partial")
-        drifted  = sum(1 for h in self.session_history if h["verdict"] == "drifted")
-        critical = sum(1 for h in self.session_history if h["verdict"] == "critical_drift")
+    def get_session_summary(self, session_id: str = None) -> dict:
+        """
+        Summarize intent analyses for a session.
+        If session_id is None, summarizes across all sessions.
+        """
+        history = (
+            [h for h in self.session_history if h.get("session_id") == session_id]
+            if session_id
+            else self.session_history
+        )
+        if not history:
+            return {"total": 0, "aligned": 0, "partial": 0, "drifted": 0, "critical": 0}
+
+        aligned  = sum(1 for h in history if h["verdict"] == "aligned")
+        partial  = sum(1 for h in history if h["verdict"] == "partial")
+        drifted  = sum(1 for h in history if h["verdict"] == "drifted")
+        critical = sum(1 for h in history if h["verdict"] == "critical_drift")
 
         return {
-            "total":    len(self.session_history),
-            "aligned":  aligned,
-            "partial":  partial,
-            "drifted":  drifted,
-            "critical": critical,
-            "avg_drift_score": sum(h["drift_score"] for h in self.session_history) // len(self.session_history),
+            "total":           len(history),
+            "aligned":         aligned,
+            "partial":         partial,
+            "drifted":         drifted,
+            "critical":        critical,
+            "avg_drift_score": sum(h["drift_score"] for h in history) // len(history),
         }
 
 
@@ -377,7 +406,7 @@ intent_engine = IntentDriftEngine()
 
 
 if __name__ == "__main__":
-    from interceptor import interceptor
+    from guard.modules.interceptor import interceptor
 
     print("\n=== GUARD Intent Drift Engine — Self Test ===\n")
 

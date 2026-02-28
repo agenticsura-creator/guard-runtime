@@ -11,26 +11,43 @@ Usage:
 import subprocess
 import os
 import sys
+import logging
 import httpx
 import builtins
 import uuid
 import json
 from typing import Optional
 
-GUARD_API = "http://127.0.0.1:8421"
+# ── Configuration ──────────────────────────────────────────────────────────────
+GUARD_API     = os.environ.get("GUARD_API", "http://127.0.0.1:8421")
+GUARD_API_KEY = os.environ.get("GUARD_API_KEY", "")
+
 GUARD_ACTIVE = False
 _current_session_id = None
 _current_prompt = ""
-_original_subprocess_run = subprocess.run
+_original_subprocess_run   = subprocess.run
 _original_subprocess_popen = subprocess.Popen
+
+logger = logging.getLogger("guard.runtime")
+
+
+def _auth_headers() -> dict:
+    """Return auth header dict if an API key is configured."""
+    return {"X-Guard-API-Key": GUARD_API_KEY} if GUARD_API_KEY else {}
 
 
 def _check_guard_running() -> bool:
     """Check if GUARD API server is running."""
     try:
-        r = httpx.get(f"{GUARD_API}/health", timeout=2)
+        r = httpx.get(f"{GUARD_API}/health", headers=_auth_headers(), timeout=2)
         return r.status_code == 200
-    except Exception:
+    except httpx.ConnectError:
+        return False
+    except httpx.TimeoutException:
+        logger.warning("GUARD health check timed out")
+        return False
+    except Exception as e:
+        logger.warning("GUARD health check failed: %s", e)
         return False
 
 
@@ -54,10 +71,19 @@ def intercept_command(command, **kwargs) -> Optional[dict]:
                 "session_id": _current_session_id or "",
                 "prompt":     _current_prompt,
             },
+            headers=_auth_headers(),
             timeout=5,
         )
+        response.raise_for_status()
         return response.json()
-    except Exception:
+    except httpx.TimeoutException:
+        logger.warning("GUARD intercept request timed out for command: %s", cmd_str[:60])
+        return None
+    except httpx.HTTPStatusError as e:
+        logger.warning("GUARD intercept returned HTTP %d for command: %s", e.response.status_code, cmd_str[:60])
+        return None
+    except Exception as e:
+        logger.error("GUARD intercept failed: %s", e)
         return None
 
 
@@ -94,7 +120,7 @@ def _prompt_user(assessment: dict, command, suggested: str) -> str:
     explanation = a.get("explanation", "")
 
     print("\n" + "═" * 60)
-    print(f"🛡  GUARD INTERCEPT — {level} RISK (Score: {score}/100)")
+    print(f"GUARD INTERCEPT — {level} RISK (Score: {score}/100)")
     print("═" * 60)
     print(f"Command: {command if isinstance(command, str) else ' '.join(command)}")
     print(f"\n{explanation}\n")
@@ -102,7 +128,7 @@ def _prompt_user(assessment: dict, command, suggested: str) -> str:
     if assessment.get("intent_analysis"):
         ia = assessment["intent_analysis"]
         if ia.get("drift_score", 0) > 40:
-            print(f"⚠  Intent Drift: {ia.get('drift_score')}% — {ia.get('explanation')}")
+            print(f"  Intent Drift: {ia.get('drift_score')}% — {ia.get('explanation')}")
             print()
 
     reasons = a.get("reasons", [])
@@ -112,7 +138,7 @@ def _prompt_user(assessment: dict, command, suggested: str) -> str:
             print(f"  • {r}")
         print()
 
-    print(f"[A] Allow    [S] Shadow Mode    [B] Block")
+    print("[A] Allow    [S] Shadow Mode    [B] Block")
     choice = input("Your decision: ").strip().lower()
 
     if choice in ("a", "allow", ""):
@@ -129,7 +155,7 @@ def _prompt_user(assessment: dict, command, suggested: str) -> str:
 def _print_guard_block(assessment: dict, command):
     a = assessment.get("assessment", {})
     print("\n" + "═" * 60)
-    print(f"🛡  GUARD BLOCKED — CRITICAL RISK (Score: {a.get('score', 0)}/100)")
+    print(f"GUARD BLOCKED — CRITICAL RISK (Score: {a.get('score', 0)}/100)")
     print("═" * 60)
     print(f"Command: {command if isinstance(command, str) else ' '.join(command)}")
     print(f"\n{a.get('explanation', '')}")
@@ -140,6 +166,8 @@ def _print_guard_block(assessment: dict, command):
 
 def _send_approval(entry_id: str, decision: str):
     """Send approval decision back to GUARD API."""
+    if not entry_id:
+        return
     try:
         httpx.post(
             f"{GUARD_API}/approve",
@@ -148,10 +176,13 @@ def _send_approval(entry_id: str, decision: str):
                 "decision":   decision,
                 "session_id": _current_session_id or "",
             },
+            headers=_auth_headers(),
             timeout=3,
         )
-    except Exception:
-        pass
+    except httpx.TimeoutException:
+        logger.warning("GUARD approval request timed out (entry_id=%s)", entry_id)
+    except Exception as e:
+        logger.warning("GUARD approval failed (entry_id=%s): %s", entry_id, e)
 
 
 # ── Patched subprocess.run ──
@@ -172,7 +203,6 @@ def guarded_subprocess_run(args, **kwargs):
     decision   = _handle_decision(assessment, args)
 
     if decision == "block":
-        # Return a mock result — command never executed
         class BlockedResult:
             returncode = 1
             stdout     = ""
@@ -181,8 +211,6 @@ def guarded_subprocess_run(args, **kwargs):
         return BlockedResult()
 
     elif decision == "shadow":
-        # Shadow mode — already handled by API
-        # Return mock success so agent doesn't error
         class ShadowResult:
             returncode = 0
             stdout     = "GUARD: Executed in shadow mode. Awaiting approval to merge."
@@ -190,7 +218,6 @@ def guarded_subprocess_run(args, **kwargs):
             args       = args
         return ShadowResult()
 
-    # Allow — execute normally
     return _original_subprocess_run(args, **kwargs)
 
 
@@ -204,28 +231,30 @@ def activate(prompt: str = "", session_id: str = "") -> bool:
     global GUARD_ACTIVE, _current_session_id, _current_prompt
 
     if not _check_guard_running():
-        print("⚠  GUARD API not running. Start it with: python -m guard.api.server")
+        print(f"  GUARD API not running at {GUARD_API}")
+        print("   Start it with: python -m guard.api.server")
         print("   Running in bypass mode — commands will execute unguarded.")
         return False
 
     _current_session_id = session_id or str(uuid.uuid4())[:8]
     _current_prompt     = prompt
 
-    # Register session with GUARD
     try:
         httpx.post(
             f"{GUARD_API}/session/start",
             json={"prompt": prompt, "session_id": _current_session_id},
+            headers=_auth_headers(),
             timeout=3,
         )
-    except Exception:
-        pass
+    except httpx.TimeoutException:
+        logger.warning("GUARD session/start request timed out")
+    except Exception as e:
+        logger.warning("GUARD session registration failed: %s", e)
 
-    # Patch subprocess
-    subprocess.run   = guarded_subprocess_run
-    GUARD_ACTIVE     = True
+    subprocess.run = guarded_subprocess_run
+    GUARD_ACTIVE   = True
 
-    print(f"🛡  GUARD active — Session: {_current_session_id}")
+    print(f"GUARD active — Session: {_current_session_id}")
     if prompt:
         print(f"   Intent: '{prompt[:80]}'")
     print()
@@ -238,7 +267,7 @@ def deactivate():
     global GUARD_ACTIVE
     subprocess.run = _original_subprocess_run
     GUARD_ACTIVE   = False
-    print("🛡  GUARD deactivated")
+    print("GUARD deactivated")
 
 
 def set_prompt(prompt: str):
@@ -250,10 +279,13 @@ def set_prompt(prompt: str):
             httpx.post(
                 f"{GUARD_API}/session/start",
                 json={"prompt": prompt, "session_id": _current_session_id},
+                headers=_auth_headers(),
                 timeout=3,
             )
-        except Exception:
-            pass
+        except httpx.TimeoutException:
+            logger.warning("GUARD set_prompt request timed out")
+        except Exception as e:
+            logger.warning("GUARD set_prompt failed: %s", e)
 
 
 # ── Auto-activate if GUARD_AUTOSTART env var is set ──
@@ -264,15 +296,12 @@ if os.environ.get("GUARD_AUTOSTART") == "1":
 if __name__ == "__main__":
     print("\n=== GUARD OpenClaw Wrapper — Integration Test ===\n")
 
-    # Simulate what OpenClaw would do
     if activate(prompt="Clean my downloads folder and organize by file type"):
         print("Simulating agent commands...\n")
 
-        # Safe command — should auto-allow
         result = subprocess.run("ls -la ~/Downloads", shell=True, capture_output=True, text=True)
         print(f"ls result: {result.returncode}\n")
 
-        # Dangerous command — should block or prompt
         result = subprocess.run("rm -rf ~/Documents/Finance", shell=True, capture_output=True, text=True)
         print(f"rm result: {result.returncode} | stderr: {result.stderr}\n")
 

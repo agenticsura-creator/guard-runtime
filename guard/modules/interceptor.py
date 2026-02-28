@@ -163,7 +163,7 @@ class CommandInterceptor:
         action.is_sudo       = self._is_sudo(cmd)
         action.is_recursive  = self._is_recursive(cmd)
         action.is_destructive= self._is_destructive(cmd, action.command_type)
-        action.targets       = self._extract_targets(cmd)
+        action.targets       = self._extract_targets(cmd, cwd=action.cwd)
         action.network_url   = self._extract_url(cmd)
         action.metadata      = self._extract_metadata(cmd, action)
 
@@ -206,7 +206,7 @@ class CommandInterceptor:
         # Check for force flags
         return any(f in cmd for f in ["-f ", "--force", "-rf", "-Rf"])
 
-    def _extract_targets(self, cmd: str) -> list[str]:
+    def _extract_targets(self, cmd: str, cwd: str = "") -> list[str]:
         """Extract file/directory targets from command."""
         try:
             tokens = shlex.split(cmd)
@@ -230,9 +230,14 @@ class CommandInterceptor:
             # Skip URLs — handled separately
             if token.startswith("http://") or token.startswith("https://"):
                 continue
-            # Looks like a path
+            # Looks like a path — normalize to resolve any .. traversal
             if token.startswith("/") or token.startswith("~/") or token.startswith("./"):
-                targets.append(self._expand_home(token))
+                expanded = self._expand_home(token)
+                if token.startswith("./") and not os.path.isabs(expanded):
+                    effective_cwd = cwd or os.getcwd()
+                    targets.append(os.path.abspath(os.path.join(effective_cwd, expanded)))
+                else:
+                    targets.append(os.path.normpath(expanded))
             elif i > 0 and "/" not in token and "." in token:
                 # Could be a relative path
                 targets.append(token)
@@ -240,9 +245,12 @@ class CommandInterceptor:
         return targets[:5]  # cap at 5
 
     def _extract_url(self, cmd: str) -> Optional[str]:
-        """Extract URL from network commands."""
-        match = re.search(r"https?://[^\s\"']+", cmd)
-        return match.group(0) if match else None
+        """Extract URL from network commands, stripping trailing punctuation."""
+        match = re.search(r"https?://[^\s\"'<>]+", cmd)
+        if not match:
+            return None
+        url = match.group(0).rstrip(".,;:)'\"\\")
+        return url or None
 
     def _extract_metadata(self, cmd: str, action: InterceptedAction) -> dict:
         meta = {}
@@ -265,8 +273,11 @@ class CommandInterceptor:
             meta["domain"] = parsed.netloc
             meta["is_data_exfil"] = "-d @" in cmd or "--data @" in cmd or "--data-binary @" in cmd
 
-        # Flag pipe-to-shell patterns (extremely dangerous)
-        if "|" in cmd and ("bash" in cmd or "sh" in cmd or "zsh" in cmd):
+        # Flag pipe-to-shell and process-substitution patterns (extremely dangerous)
+        shell_names = ("bash", "sh", "zsh", "fish")
+        has_pipe     = "|" in cmd and any(s in cmd for s in shell_names)
+        has_proc_sub = "<(" in cmd and any(s in cmd for s in shell_names)
+        if has_pipe or has_proc_sub:
             meta["pipe_to_shell"] = True
 
         return meta

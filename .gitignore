@@ -1,0 +1,33 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+*.egg-info/
+dist/
+build/
+.eggs/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Test / coverage
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Secrets and local config
+.env
+*.db
+*.sqlite3
+
+# GUARD runtime data
+.guard/
+
+# macOS
+.DS_Store
+
+# Logs
+*.log

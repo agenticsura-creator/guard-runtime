@@ -15,6 +15,13 @@ setup(
         "pydantic>=2.0",
         "watchdog>=3.0",
     ],
+    extras_require={
+        "dev": [
+            "pytest>=7",
+            "pytest-asyncio>=0.21",
+            "httpx>=0.24",
+        ],
+    },
     entry_points={
         "console_scripts": [
             "guard=guard.api.server:main",
