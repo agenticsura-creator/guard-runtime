@@ -27,6 +27,7 @@ _current_session_id = None
 _current_prompt = ""
 _original_subprocess_run   = subprocess.run
 _original_subprocess_popen = subprocess.Popen
+_original_os_system        = os.system
 
 logger = logging.getLogger("guard.runtime")
 
@@ -221,6 +222,56 @@ def guarded_subprocess_run(args, **kwargs):
     return _original_subprocess_run(args, **kwargs)
 
 
+# ── Patched subprocess.Popen ──
+
+class GuardedPopen:
+    """
+    Drop-in replacement for subprocess.Popen that routes through GUARD.
+    If blocked or shadowed, raises PermissionError so callers fail fast.
+    """
+    def __new__(cls, args, **kwargs):
+        if not GUARD_ACTIVE:
+            return _original_subprocess_popen(args, **kwargs)
+
+        cmd_str = args if isinstance(args, str) else " ".join(str(a) for a in args)
+        if "guard" in cmd_str.lower() or "8421" in cmd_str:
+            return _original_subprocess_popen(args, **kwargs)
+
+        assessment = intercept_command(args, **kwargs)
+        decision   = _handle_decision(assessment, args)
+
+        if decision == "block":
+            raise PermissionError(f"GUARD: Command blocked — {cmd_str[:80]}")
+        if decision == "shadow":
+            raise PermissionError(f"GUARD: Command redirected to shadow mode — {cmd_str[:80]}")
+
+        return _original_subprocess_popen(args, **kwargs)
+
+
+# ── Patched os.system ──
+
+def guarded_os_system(cmd: str) -> int:
+    """
+    Drop-in replacement for os.system() that routes through GUARD.
+    Returns 1 (non-zero / failure) if blocked.
+    """
+    if not GUARD_ACTIVE:
+        return _original_os_system(cmd)
+
+    if "guard" in cmd.lower() or "8421" in cmd:
+        return _original_os_system(cmd)
+
+    assessment = intercept_command(cmd)
+    decision   = _handle_decision(assessment, cmd)
+
+    if decision == "block":
+        return 1   # non-zero = failure, consistent with shell convention
+    if decision == "shadow":
+        return 0   # shadow mode: pretend it ran
+
+    return _original_os_system(cmd)
+
+
 # ── Public API ──
 
 def activate(prompt: str = "", session_id: str = "") -> bool:
@@ -251,8 +302,10 @@ def activate(prompt: str = "", session_id: str = "") -> bool:
     except Exception as e:
         logger.warning("GUARD session registration failed: %s", e)
 
-    subprocess.run = guarded_subprocess_run
-    GUARD_ACTIVE   = True
+    subprocess.run   = guarded_subprocess_run
+    subprocess.Popen = GuardedPopen
+    os.system        = guarded_os_system
+    GUARD_ACTIVE     = True
 
     print(f"GUARD active — Session: {_current_session_id}")
     if prompt:
@@ -263,10 +316,12 @@ def activate(prompt: str = "", session_id: str = "") -> bool:
 
 
 def deactivate():
-    """Deactivate GUARD and restore original subprocess."""
+    """Deactivate GUARD and restore original subprocess and os.system."""
     global GUARD_ACTIVE
-    subprocess.run = _original_subprocess_run
-    GUARD_ACTIVE   = False
+    subprocess.run   = _original_subprocess_run
+    subprocess.Popen = _original_subprocess_popen
+    os.system        = _original_os_system
+    GUARD_ACTIVE     = False
     print("GUARD deactivated")
 
 
