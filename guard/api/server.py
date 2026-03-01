@@ -418,9 +418,10 @@ async def start_session(req: SessionStart) -> dict:
     }
 
     try:
-        snapshot = snapshot_manager.create_snapshot(
-            session_id=session_id,
-            label=f"Pre-session: {req.prompt[:50]}",
+        snapshot = await asyncio.to_thread(
+            snapshot_manager.create_snapshot,
+            session_id,
+            f"Pre-session: {req.prompt[:50]}",
         )
         snapshot_id = snapshot.snapshot_id
     except Exception as e:
@@ -473,7 +474,9 @@ async def list_snapshots() -> dict:
 
 @app.post("/snapshots/create", dependencies=[_auth])
 async def create_snapshot(req: SnapshotRequest) -> dict:
-    snap = snapshot_manager.create_snapshot(req.session_id, req.label)
+    snap = await asyncio.to_thread(
+        snapshot_manager.create_snapshot, req.session_id, req.label
+    )
     return snap.to_dict()
 
 
