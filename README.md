@@ -1,15 +1,17 @@
 # GUARD Runtime
 
-**Real-time safety layer for AI agents running on your machine.**
+**Real-time safety layer for any AI agent running on your machine.**
 
-GUARD sits between OpenClaw and your operating system. Every command the agent tries to run is intercepted, risk-scored, and either allowed, flagged for your approval, run in shadow mode, or blocked — before it ever touches your files.
+GUARD sits between your AI agent and the operating system. Every command the agent tries to run is intercepted, risk-scored, and either allowed, flagged for your approval, run in shadow mode, or blocked — before it ever touches your files.
+
+Works with OpenClaw, LangChain, AutoGPT, CrewAI, or any Python-based agent.
 
 ---
 
 ## How It Works
 
 ```
-OpenClaw generates a command
+Agent generates a command
         ↓
 GUARD intercepts it (nothing runs yet)
         ↓
@@ -20,7 +22,7 @@ Risk Engine scores it 0–100
   > 85  →  Automatically blocked
 ```
 
-**Intent Drift Detection:** When a session starts, OpenClaw declares its goal (e.g. *"organize my downloads"*). GUARD tracks every subsequent command against that stated goal. If the agent suddenly tries to access credentials, install packages, or touch system files mid-task, the drift score spikes and GUARD intercepts it.
+**Intent Drift Detection:** When a session starts, the agent declares its goal (e.g. *"organize my downloads"*). GUARD tracks every subsequent command against that stated goal. If the agent suddenly tries to access credentials, install packages, or touch system files mid-task, the drift score spikes and GUARD intercepts it.
 
 **Snapshot & Rollback:** Before each session, GUARD snapshots your `~/Downloads`, `~/Documents`, and `~/Desktop`. If something goes wrong, restore to the exact pre-session state from the dashboard in one click.
 
@@ -59,9 +61,9 @@ Dashboard at `http://127.0.0.1:8421/dashboard`.
 
 ---
 
-## OpenClaw Integration
+## Agent Integration
 
-Add two lines to your OpenClaw entry point — no source code changes to OpenClaw needed:
+Add two lines before your agent runs — no changes to the agent's source code needed:
 
 ```python
 import guard_runtime
@@ -72,18 +74,39 @@ guard_runtime.activate(
     session_id="my-session-01"
 )
 
-# ... run OpenClaw normally ...
+# ... run your agent normally ...
 
 # Deactivate when done
 guard_runtime.deactivate()
 ```
 
-GUARD patches `subprocess.run` at import time. Every shell command OpenClaw runs is automatically routed through the risk engine. If GUARD's server is not running, it falls back to bypass mode so OpenClaw still works — just unguarded.
+GUARD patches all three Python shell execution methods at activation time:
+
+| Method | Covered |
+|---|---|
+| `subprocess.run()` | ✅ |
+| `subprocess.Popen()` | ✅ |
+| `os.system()` | ✅ |
+
+Every shell command the agent attempts is routed through the risk engine regardless of which method it uses. If GUARD's server is not running, it falls back to bypass mode so the agent still works — just unguarded.
+
+### Works with any Python agent
+
+```python
+# OpenClaw
+import guard_runtime; guard_runtime.activate(prompt="...")
+
+# LangChain agent
+import guard_runtime; guard_runtime.activate(prompt="...")
+
+# AutoGPT, CrewAI, or any custom agent
+import guard_runtime; guard_runtime.activate(prompt="...")
+```
 
 ### Auto-activate via environment variable
 
 ```bash
-GUARD_AUTOSTART=1 GUARD_PROMPT="Clean my downloads" python3 your_openclaw_script.py
+GUARD_AUTOSTART=1 GUARD_PROMPT="Clean my downloads" python3 your_agent_script.py
 ```
 
 ---
@@ -169,7 +192,7 @@ guard/
 │   ├── intent_engine.py   # Intent drift detector — tracks goal vs. actions
 │   ├── shadow_executor.py # Shadow mode — runs commands in isolated temp dir
 │   └── snapshot_manager.py# Filesystem snapshots + restore
-├── guard_runtime.py       # OpenClaw integration — patches subprocess.run
+├── guard_runtime.py       # Agent integration — patches subprocess.run/Popen + os.system
 └── setup.py
 
 dashboard/
